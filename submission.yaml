@@ -13,9 +13,10 @@
 # limitations under the License.
 
 name: my-harness
-model_api: google-cloud/claude-opus-5-5
+model_api: openai-compatible/deepseek-chat
+model_base_url: https://api.deepseek.com/v1
 install: >-
-  npm ci --prefix {src} --no-fund --no-audit
+  NODE_OPTIONS=--dns-result-order=ipv4first npm ci --prefix {src} --no-fund --no-audit
   && uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py

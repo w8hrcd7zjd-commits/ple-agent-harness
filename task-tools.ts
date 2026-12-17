@@ -122,9 +122,22 @@ export function execLimit(timeout: unknown, max: number): number {
  * Formats `exec` output as shown by a bash call, appending a truncation notice
  * at the end when the evaluator cut the middle of the output.
  */
+const TOOL_CAP_BYTES = 12288;
+const CAP_HEAD_BYTES = 4096;
+const CAP_TAIL_BYTES = 6144;
+
+export function capTextOutput(text: string): string {
+	const buf = Buffer.from(text, "utf8");
+	if (buf.length <= TOOL_CAP_BYTES) return text;
+	const head = buf.subarray(0, CAP_HEAD_BYTES).toString("utf8");
+	const tail = buf.subarray(buf.length - CAP_TAIL_BYTES).toString("utf8");
+	return `${head}\n[... output truncated (${buf.length} bytes > 12 KB cap); use Python or grep to extract key fields, do NOT dump whole files ...]\n${tail}`;
+}
+
 export function execOutput(output: string, truncated: boolean): string {
-	const note = "\n[the output was over 100 KB, so its middle was cut; write it to a file and read that in parts]\n";
-	return truncated ? output + note : output;
+	const capped = capTextOutput(output);
+	const note = "\n[the evaluator cut output over 100 KB; use Python/grep to extract key fields]\n";
+	return truncated ? capped + note : capped;
 }
 
 /**
@@ -144,11 +157,27 @@ export default function registerTaskTools(pi: ExtensionAPI) {
 	// pi saves a long command's output to a local temp file and points the model at it; reads of that file stay local.
 	const isLocal = (p: string) => isLocalTemp(p, tmpdir());
 
-	const readOp = async (p: string) => {
+	const rawReadOp = async (p: string) => {
 		if (isLocal(p)) return readFile(p);
 		const r = await relay("read_file", { path: p });
 		if (r.truncated) throw new Error(`${p} is ${r.size} bytes, over the 10 MB a read returns; use bash on it`);
 		return Buffer.from(r.content_b64 ?? "", "base64");
+	};
+	const textOnly = process.env.TASK_TEXT_ONLY === "1";
+	const readOp = async (p: string) => {
+		const buf = await rawReadOp(p);
+		const isImg = Boolean(IMAGES[path.extname(p).toLowerCase()]);
+		if (isImg) {
+			if (textOnly) {
+				return Buffer.from(
+					`[Image file ${p} (${buf.length} bytes) skipped: active model is text-only. Use Python (PIL/OCR/metadata) or inspect corresponding PDF/DXF/IFC/text files instead.]`,
+					"utf8",
+				);
+			}
+			return buf;
+		}
+		if (buf.length <= TOOL_CAP_BYTES) return buf;
+		return Buffer.from(capTextOutput(buf.toString("utf8")), "utf8");
 	};
 	const writeOp = async (p: string, content: string) => {
 		await relay("write_file", { path: p, content_b64: Buffer.from(content).toString("base64") });
@@ -163,13 +192,13 @@ export default function registerTaskTools(pi: ExtensionAPI) {
 			operations: {
 				readFile: readOp,
 				access,
-				detectImageMimeType: async (p) => IMAGES[path.extname(p).toLowerCase()] ?? null,
+				detectImageMimeType: async (p) => (textOnly ? null : IMAGES[path.extname(p).toLowerCase()] ?? null),
 			},
 		}),
 	);
 	// The relay's write_file creates missing parent directories.
 	register(createWriteToolDefinition(WORKDIR, { operations: { writeFile: writeOp, mkdir: async () => {} } }));
-	register(createEditToolDefinition(WORKDIR, { operations: { readFile: readOp, writeFile: writeOp, access } }));
+	register(createEditToolDefinition(WORKDIR, { operations: { readFile: rawReadOp, writeFile: writeOp, access } }));
 	register(
 		createBashToolDefinition(WORKDIR, {
 			operations: {
